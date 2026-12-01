@@ -6,8 +6,12 @@ Variáveis de ambiente / secrets:
   DATABASE_URL        (opcional: se definida, habilita o armazenamento com consentimento)
   OPENS_SALT          (obrigatória se DATABASE_URL for usada: pseudonimização de usuários)
   OPENS_CONTATO_PRIVACIDADE, OPENS_RETENCAO_DIAS, OPENS_PASTA_MIDIAS (opcionais)
+  OPENS_ARMAZENAR_MIDIA  ("0" = não guarda imagens/vídeos, só links e análises; use no Streamlit Cloud)
+  OPENS_ADMIN_CODE       (libera a "Área administrativa" de consulta e exportação dos dados)
 """
+import csv
 import hmac
+import io
 import os
 import tempfile
 from pathlib import Path
@@ -139,7 +143,8 @@ def mostrar(r: dict) -> None:
     # o aviso de limitações aparece sempre, inclusive nos erros
     st.info(r.get("avisos_e_limitacoes", ""))
     if "id_base" in r:
-        st.caption(f"Material e análise armazenados (retenção de {RETENCAO} dias). "
+        oque = "Material e análise armazenados" if oa.midias_ativas() else "Link e análise armazenados"
+        st.caption(f"{oque} (retenção de {RETENCAO} dias). "
                    "Para excluir, use a seção \"Excluir meus dados\" abaixo.")
     # site do OPeNS: última linha da mensagem de análise (antes do detalhe técnico)
     st.markdown(f"Saiba mais sobre o Observatório da Publicidade Não Sexista (OPeNS): "
@@ -155,8 +160,9 @@ with st.expander("Aviso de privacidade (LGPD)"):
 consentimento = False
 usuario = ""
 if ARMAZENAMENTO_ATIVO:
+    _oque = "do material e da análise" if oa.midias_ativas() else "do link e da análise (a imagem ou o vídeo não é guardado)"
     consentimento = st.checkbox(
-        "Li o aviso e autorizo o armazenamento do material e da análise para fins de pesquisa. "
+        f"Li o aviso e autorizo o armazenamento {_oque} para fins de pesquisa. "
         "(Opcional: sem esta autorização a análise é feita, mas nada é guardado.)")
     usuario = st.text_input("Identificação (opcional — gravada apenas como hash)")
 else:
@@ -188,22 +194,26 @@ if st.button("Analisar", type="primary", disabled=not (arquivo or link)):
                 con = None
                 st.warning(f"Armazenamento indisponível ({e}). A análise será feita sem gravar.")
 
-        for origem, lk, arq in itens:
-            nota = None
-            try:
-                if origem == "link":
-                    arq, nota = oa.baixar_link(lk, Path(tmp))
-                r = oa.analisar(arq, cliente(), oa.MODELO_PADRAO, QUADROS, None, nota)
-            except Exception as e:
-                ext = arq.suffix.lower() if arq else ""
-                tipo = "video" if ext in oa.EXT_VIDEO else "imagem" if ext in oa.EXT_IMAGEM else None
-                r = oa.anexar_avisos({"erro": str(e)}, tipo, QUADROS, False, nota)
-            if con is not None:
+        try:
+            for origem, lk, arq in itens:
+                nota = None
                 try:
-                    oa.registrar(con, PASTA, origem, lk, arq, r, usuario_hash, RETENCAO)
+                    if origem == "link":
+                        arq, nota = oa.baixar_link(lk, Path(tmp))
+                    r = oa.analisar(arq, cliente(), oa.MODELO_PADRAO, QUADROS, None, nota)
                 except Exception as e:
-                    st.warning(f"Não foi possível armazenar este item ({e}).")
-            mostrar(r)
+                    ext = arq.suffix.lower() if arq else ""
+                    tipo = "video" if ext in oa.EXT_VIDEO else "imagem" if ext in oa.EXT_IMAGEM else None
+                    r = oa.anexar_avisos({"erro": str(e)}, tipo, QUADROS, False, nota)
+                if con is not None:
+                    try:
+                        oa.registrar(con, PASTA, origem, lk, arq, r, usuario_hash, RETENCAO)
+                    except Exception as e:
+                        st.warning(f"Não foi possível armazenar este item ({e}).")
+                mostrar(r)
+        finally:
+            if con is not None:
+                con.close()  # não deixa conexões abertas no banco
 
 # --- Direito de exclusão ---------------------------------------------------------
 if ARMAZENAMENTO_ATIVO:
@@ -213,7 +223,48 @@ if ARMAZENAMENTO_ATIVO:
         quem = st.text_input("Identificação usada nos envios", key="excluir_quem")
         if st.button("Excluir", disabled=not quem.strip()):
             try:
-                n = oa.excluir(oa.conectar_base(PASTA), usuario_hash=oa.pseudonimizar(quem))
+                with oa.conectar_base(PASTA) as con_ex:
+                    n = oa.excluir(con_ex, usuario_hash=oa.pseudonimizar(quem))
                 st.success(f"{n} registro(s) excluído(s).")
             except Exception as e:
                 st.error(f"Não foi possível excluir: {e}")
+
+
+# --- Área administrativa (consulta dos dados guardados) -----------------------------
+ADMIN_CODE = os.environ.get("OPENS_ADMIN_CODE")
+if ARMAZENAMENTO_ATIVO and ADMIN_CODE:
+    with st.expander("Área administrativa"):
+        digitado_admin = st.text_input("Código administrativo", type="password", key="admin_codigo")
+        if not digitado_admin:
+            pass
+        elif not hmac.compare_digest(digitado_admin.encode(), ADMIN_CODE.encode()):
+            st.error("Código administrativo inválido.")
+        else:
+            filtro = st.selectbox("Filtrar por resultado",
+                                  ["todos", "suspeito", "não suspeito", "não aplicável"], key="admin_filtro")
+            try:
+                with oa.conectar_base(PASTA) as con_adm:
+                    linhas = oa.consultar(con_adm, None if filtro == "todos" else filtro)
+            except Exception as e:
+                linhas = []
+                st.error(f"Não foi possível consultar a base: {e}")
+            if not linhas:
+                st.info("Nenhum registro encontrado.")
+            else:
+                for l in linhas:
+                    l["criterios"] = "; ".join(l["criterios"] or [])
+                st.write(f"{len(linhas)} registro(s) (máx. 1000, mais recentes primeiro).")
+                st.dataframe(linhas, use_container_width=True)
+                contagem = {}
+                for l in linhas:
+                    for c in [x for x in l["criterios"].split("; ") if x]:
+                        contagem[c] = contagem.get(c, 0) + 1
+                if contagem:
+                    st.markdown("**Ocorrências por critério**")
+                    st.bar_chart(contagem)
+                saida = io.StringIO()
+                escritor = csv.DictWriter(saida, fieldnames=list(linhas[0].keys()))
+                escritor.writeheader()
+                escritor.writerows(linhas)
+                st.download_button("Baixar tabela (CSV)", ("﻿" + saida.getvalue()).encode("utf-8"),
+                                   file_name="identificador_publicidade_sexista.csv", mime="text/csv")

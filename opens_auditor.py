@@ -433,20 +433,37 @@ TERMO_VERSAO = "1.0"
 RETENCAO_PADRAO_DIAS = 180
 
 
+def midias_ativas() -> bool:
+    """False quando OPENS_ARMAZENAR_MIDIA=0 (ex.: hospedagem sem disco permanente):
+    nesse caso só links e análises vão para o banco; imagens e vídeos não são guardados."""
+    return os.environ.get("OPENS_ARMAZENAR_MIDIA", "1").strip() != "0"
+
+
 def aviso_privacidade(dias: int) -> str:
     contato = os.environ.get("OPENS_CONTATO_PRIVACIDADE", "[defina OPENS_CONTATO_PRIVACIDADE]")
+    if midias_ativas():
+        dados = ("imagem/vídeo ou link enviado, resultado da análise e um identificador pseudonimizado "
+                 "de quem enviou.\n")
+        menores = "Menores de idade: mídias com pessoas aparentemente menores não são armazenadas, apenas a análise.\n"
+        retencao = f"Retenção: {dias} dias; depois os dados e as mídias são excluídos automaticamente.\n"
+    else:
+        dados = ("link enviado (sem parâmetros), resultado da análise e um identificador pseudonimizado de "
+                 "quem enviou. A imagem ou o vídeo enviado NÃO é armazenado.\n")
+        menores = ""
+        retencao = f"Retenção: {dias} dias; depois os dados são excluídos automaticamente.\n"
     return (
         f"AVISO DE PRIVACIDADE (LGPD) — versão {TERMO_VERSAO}\n"
         "Finalidade: auditar peças publicitárias segundo os critérios do OPeNS e compor uma base de pesquisa.\n"
-        "Dados tratados: imagem/vídeo ou link enviado, resultado da análise e um identificador pseudonimizado "
-        "de quem enviou.\n"
+        f"Dados tratados: {dados}"
         "Compartilhamento: o conteúdo é processado pela API da Anthropic (operador) para gerar a análise.\n"
-        "Menores de idade: mídias com pessoas aparentemente menores não são armazenadas, apenas a análise.\n"
-        f"Retenção: {dias} dias; depois os dados e as mídias são excluídos automaticamente.\n"
+        f"{menores}"
+        f"{retencao}"
         "Seus direitos: acesso, correção e exclusão a qualquer momento, pelo contato "
         f"{contato}.\n"
         "Envie apenas material que você tem direito de compartilhar; evite imagens de pessoas privadas."
     )
+
+
 TIPOS_MIME = {
     "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
     "image/bmp": ".bmp", "image/x-ms-bmp": ".bmp", "image/tiff": ".tiff",
@@ -464,12 +481,13 @@ def conectar_base(pasta: Path) -> psycopg.Connection:
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError("Defina DATABASE_URL (ex.: postgresql://usuario:senha@host:5432/opens).")
-    (pasta / "midias").mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(pasta / "midias", 0o700)  # só o dono da aplicação acessa as mídias
-    except OSError:
-        pass
-    con = psycopg.connect(url)
+    if midias_ativas():
+        (pasta / "midias").mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(pasta / "midias", 0o700)  # só o dono da aplicação acessa as mídias
+        except OSError:
+            pass
+    con = psycopg.connect(url, connect_timeout=20)  # bancos serverless podem demorar ao "acordar"
     con.execute("""
         CREATE TABLE IF NOT EXISTS submissoes (
             id                   BIGSERIAL PRIMARY KEY,
@@ -622,13 +640,17 @@ def baixar_link(url: str, pasta_tmp: Path, _nivel: int = 0) -> tuple[Path, str |
     raise LinkSemMidia(MENSAGEM_LINK_SEM_MIDIA)
 
 
-def guardar_midia(pasta: Path, caminho: Path) -> tuple[str, Path]:
-    """Copia a mídia para a base usando o SHA-256 como nome (sem duplicar)."""
+def _sha256(caminho: Path) -> str:
     h = hashlib.sha256()
     with open(caminho, "rb") as f:
         for bloco in iter(lambda: f.read(1 << 20), b""):
             h.update(bloco)
-    sha = h.hexdigest()
+    return h.hexdigest()
+
+
+def guardar_midia(pasta: Path, caminho: Path) -> tuple[str, Path]:
+    """Copia a mídia para a base usando o SHA-256 como nome (sem duplicar)."""
+    sha = _sha256(caminho)
     destino = pasta / "midias" / f"{sha}{caminho.suffix.lower()}"
     if not destino.exists():
         shutil.copy2(caminho, destino)
@@ -644,7 +666,10 @@ def registrar(con: psycopg.Connection, pasta: Path, origem: str, link: str | Non
         if ext in EXT_IMAGEM | EXT_VIDEO:
             tipo = "video" if ext in EXT_VIDEO else "imagem"
             if not menores:  # minimização: mídia com menores não é retida
-                sha, destino = guardar_midia(pasta, caminho)
+                if midias_ativas():
+                    sha, destino = guardar_midia(pasta, caminho)
+                else:
+                    sha = _sha256(caminho)  # sem guardar o arquivo: só a "impressão digital", para achar repetidos
     link_limpo = limpar_link(link) if link else None
     dados = {**r, "arquivo": link_limpo or "(arquivo enviado)"}  # sem nome de arquivo do usuário
     dados.pop("id_base", None)
@@ -663,6 +688,26 @@ def registrar(con: psycopg.Connection, pasta: Path, origem: str, link: str | Non
     )
     r["id_base"] = cur.fetchone()[0]
     con.commit()
+
+
+def consultar(con: psycopg.Connection, resultado: str | None = None, limite: int = 1000) -> list[dict]:
+    """Lista as submissões mais recentes (para a área administrativa). O usuário aparece só como hash curto."""
+    from psycopg.rows import dict_row
+
+    filtro, params = "", []
+    if resultado:
+        filtro = "WHERE resultado = %s"
+        params.append(resultado)
+    params.append(limite)
+    with con.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""SELECT id, to_char(data_hora AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY HH24:MI') AS data_hora,
+                       LEFT(COALESCE(usuario_hash, ''), 8) AS usuario, origem, link, tipo, resultado,
+                       criterios, contem_menores, midia_retida,
+                       to_char(retencao_ate AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY') AS retido_ate,
+                       analise->>'justificativa' AS justificativa, erro
+                FROM submissoes {filtro} ORDER BY id DESC LIMIT %s""", params)
+        return cur.fetchall()
 
 
 def _remover_midias_orfas(con: psycopg.Connection, removidos: list) -> None:

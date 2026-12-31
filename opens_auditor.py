@@ -403,7 +403,8 @@ def etapa2_auditar(client, modelo: str, descricao: str) -> dict:
 
 
 def analisar(caminho: Path, client, modelo: str, n_quadros: int,
-             descricao_externa: str | None = None, nota_extra: str | None = None) -> dict:
+             descricao_externa: str | None = None, nota_extra: str | None = None,
+             extras: list[Path] | None = None) -> dict:
     ext = caminho.suffix.lower()
     if ext in EXT_IMAGEM:
         tipo = "imagem"
@@ -415,13 +416,15 @@ def analisar(caminho: Path, client, modelo: str, n_quadros: int,
     if descricao_externa:
         descricao = descricao_externa
     elif tipo == "imagem":
-        descricao = etapa1_descrever(client, modelo, carregar_imagem(caminho))
+        blocos = [b for c in [caminho, *(extras or [])] for b in carregar_imagem(c)]
+        descricao = etapa1_descrever(client, modelo, blocos)
     else:
         descricao = etapa1_descrever(client, modelo, extrair_quadros(caminho, n_quadros))
 
     resultado = etapa2_auditar(client, modelo, descricao)
     resultado["arquivo"] = caminho.name
-    return anexar_avisos(resultado, tipo, n_quadros, bool(descricao_externa), nota_extra)
+    # prévias do YouTube (extras) não são uma "imagem estática": vale só a nota específica
+    return anexar_avisos(resultado, None if extras else tipo, n_quadros, bool(descricao_externa), nota_extra)
 
 
 # --------------------------------------------------------------------------
@@ -429,7 +432,7 @@ def analisar(caminho: Path, client, modelo: str, n_quadros: int,
 # --------------------------------------------------------------------------
 PASTA_BASE_PADRAO = Path("base_opens")  # pasta das mídias (os metadados ficam no PostgreSQL)
 LIMITE_DOWNLOAD = 100 * 1024 * 1024  # 100 MB por arquivo baixado
-TERMO_VERSAO = "1.0"
+TERMO_VERSAO = "1.1"
 RETENCAO_PADRAO_DIAS = 180
 
 
@@ -455,7 +458,8 @@ def aviso_privacidade(dias: int) -> str:
         f"AVISO DE PRIVACIDADE (LGPD) — versão {TERMO_VERSAO}\n"
         "Finalidade: auditar peças publicitárias segundo os critérios do OPeNS e compor uma base de pesquisa.\n"
         f"Dados tratados: {dados}"
-        "Compartilhamento: o conteúdo é processado pela API da Anthropic (operador) para gerar a análise.\n"
+        "Compartilhamento: o conteúdo é processado pela API da Anthropic (operador) para gerar a análise. "
+        "Links do YouTube também podem ser enviados à API Gemini, do Google, que assiste ao vídeo.\n"
         f"{menores}"
         f"{retencao}"
         "Seus direitos: acesso, correção e exclusão a qualquer momento, pelo contato "
@@ -527,6 +531,9 @@ def pseudonimizar(usuario: str | None) -> str | None:
 
 def limpar_link(url: str) -> str:
     """Remove credenciais, query string e fragmento antes de gravar o link."""
+    vid = id_youtube(url)
+    if vid:
+        return f"https://youtu.be/{vid}"
     p = urllib.parse.urlparse(url)
     host = p.hostname or ""
     if p.port:
@@ -592,6 +599,75 @@ def _midias_da_pagina(texto: str, url_base: str) -> list[str]:
         elif k in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"):
             imagens.append(alvo)
     return list(dict.fromkeys(videos + imagens))  # vídeos primeiro; sem repetidos
+
+
+NOTA_YOUTUBE = (
+    "Link do YouTube: o vídeo NÃO foi baixado nem assistido. Foram analisadas apenas {n} imagens de prévia "
+    "publicadas pelo YouTube (capa e/ou quadros avulsos), sem áudio. Um resultado \"não suspeito\" não vale "
+    "para o vídeo inteiro; para analisá-lo, envie o arquivo."
+)
+
+
+def id_youtube(url: str) -> str | None:
+    """Devolve o código do vídeo se o link for do YouTube; senão, None."""
+    p = urllib.parse.urlparse(url)
+    host = (p.hostname or "").lower().removeprefix("www.").removeprefix("m.")
+    partes = p.path.strip("/").split("/")
+    vid = None
+    if host == "youtu.be":
+        vid = partes[0]
+    elif host == "youtube.com":
+        if partes[0] == "watch":
+            vid = urllib.parse.parse_qs(p.query).get("v", [None])[0]
+        elif partes[0] in ("shorts", "embed", "live") and len(partes) > 1:
+            vid = partes[1]
+    return vid if vid and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else None
+
+
+def baixar_previas_youtube(vid: str, pasta_tmp: Path) -> tuple[list[Path], str]:
+    """Baixa a capa e até 3 quadros de prévia de um vídeo do YouTube (não baixa o vídeo)."""
+    caminhos = []
+    # cada grupo é uma imagem; os nomes são alternativas, da melhor para a pior
+    for nomes in (("maxresdefault", "hqdefault"), ("hq1",), ("hq2",), ("hq3",)):
+        for nome in nomes:
+            try:
+                caminho, _ = baixar_link(f"https://i.ytimg.com/vi/{vid}/{nome}.jpg", pasta_tmp, _nivel=1)
+            except (LinkSemMidia, ValueError, OSError):
+                continue
+            caminhos.append(caminho)
+            break
+    if not caminhos:
+        raise LinkSemMidia("Não foi possível obter as imagens de prévia deste vídeo do YouTube "
+                           "(pode ser privado ou ter sido removido). Envie o arquivo do vídeo.")
+    return caminhos, NOTA_YOUTUBE.format(n=len(caminhos))
+
+
+MODELO_VIDEO_GEMINI = "gemini-3.8-flash"
+NOTA_GEMINI = (
+    "Vídeo do YouTube descrito pela API Gemini (Google), que amostra cerca de 1 quadro por segundo e considera "
+    "o áudio; cenas muito rápidas podem escapar. O julgamento pelos critérios foi feito pelo Claude a partir "
+    "dessa descrição."
+)
+PEDIDO_AUDIO = ("\n\nÉ um vídeo completo: descreva a sequência de cenas com o tempo aproximado e transcreva "
+                "também a narração, as falas e a letra de jingles relevantes para a análise.")
+
+
+def analisar_youtube(vid: str, client, modelo: str) -> dict:
+    """O Gemini assiste ao vídeo público pelo link (etapa 1) e o Claude audita a descrição (etapa 2)."""
+    from google import genai  # usa a variável GEMINI_API_KEY
+
+    interacao = genai.Client().interactions.create(
+        model=os.environ.get("OPENS_MODELO_VIDEO", MODELO_VIDEO_GEMINI),
+        input=[{"type": "text", "text": PROMPT_DESCRICAO + PEDIDO_AUDIO},
+               {"type": "video", "uri": f"https://www.youtube.com/watch?v={vid}"}],
+    )
+    descricao = (interacao.output_text or "").strip()
+    if not descricao:
+        raise ValueError("O Gemini não devolveu a descrição do vídeo.")
+    resultado = etapa2_auditar(client, modelo, descricao)
+    resultado["arquivo"] = f"https://youtu.be/{vid}"
+    resultado["descricao_video"] = descricao  # permite ao revisor conferir o que foi "visto"
+    return anexar_avisos(resultado, None, 0, False, NOTA_GEMINI)
 
 
 def baixar_link(url: str, pasta_tmp: Path, _nivel: int = 0) -> tuple[Path, str | None]:
@@ -829,11 +905,15 @@ def main():
     resultados = []
     with tempfile.TemporaryDirectory() as tmp:
         for origem, link, arq in itens:
-            nota = None
+            nota, extras = None, []
             try:
                 if origem == "link":
-                    arq, nota = baixar_link(link, Path(tmp))
-                r = analisar(arq, client, args.modelo, args.frames, descricao_externa, nota)
+                    if vid := id_youtube(link):
+                        previas, nota = baixar_previas_youtube(vid, Path(tmp))
+                        arq, extras = previas[0], previas[1:]
+                    else:
+                        arq, nota = baixar_link(link, Path(tmp))
+                r = analisar(arq, client, args.modelo, args.frames, descricao_externa, nota, extras)
             except Exception as e:  # um item com erro não derruba o lote
                 ext = arq.suffix.lower() if arq else ""
                 tipo = "video" if ext in EXT_VIDEO else "imagem" if ext in EXT_IMAGEM else None

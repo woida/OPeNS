@@ -4,6 +4,7 @@ Variáveis de ambiente / secrets:
   ANTHROPIC_API_KEY   (obrigatória)
   APP_ACCESS_CODE     (recomendada: código de acesso, evita uso indevido da sua chave de API)
   DATABASE_URL        (opcional: se definida, habilita o armazenamento com consentimento)
+  GEMINI_API_KEY      (opcional: permite assistir a vídeos públicos do YouTube pelo link)
   OPENS_SALT          (obrigatória se DATABASE_URL for usada: pseudonimização de usuários)
   OPENS_CONTATO_PRIVACIDADE, OPENS_RETENCAO_DIAS, OPENS_PASTA_MIDIAS (opcionais)
   OPENS_ARMAZENAR_MIDIA  ("0" = não guarda imagens/vídeos, só links e análises; use no Streamlit Cloud)
@@ -196,11 +197,24 @@ if st.button("Analisar", type="primary", disabled=not (arquivo or link)):
 
         try:
             for origem, lk, arq in itens:
-                nota = None
+                nota, extras = None, []
                 try:
+                    r = None
                     if origem == "link":
-                        arq, nota = oa.baixar_link(lk, Path(tmp))
-                    r = oa.analisar(arq, cliente(), oa.MODELO_PADRAO, QUADROS, None, nota)
+                        if vid := oa.id_youtube(lk):
+                            if os.environ.get("GEMINI_API_KEY"):
+                                try:
+                                    r = oa.analisar_youtube(vid, cliente(), oa.MODELO_PADRAO)
+                                except Exception as e:
+                                    st.warning(f"Não foi possível assistir ao vídeo ({e}). "
+                                               "Serão analisadas só as imagens de prévia.")
+                            if r is None:
+                                previas, nota = oa.baixar_previas_youtube(vid, Path(tmp))
+                                arq, extras = previas[0], previas[1:]
+                        else:
+                            arq, nota = oa.baixar_link(lk, Path(tmp))
+                    if r is None:
+                        r = oa.analisar(arq, cliente(), oa.MODELO_PADRAO, QUADROS, None, nota, extras)
                 except Exception as e:
                     ext = arq.suffix.lower() if arq else ""
                     tipo = "video" if ext in oa.EXT_VIDEO else "imagem" if ext in oa.EXT_IMAGEM else None

@@ -165,7 +165,10 @@ if ARMAZENAMENTO_ATIVO:
     consentimento = st.checkbox(
         f"Li o aviso e autorizo o armazenamento {_oque} para fins de pesquisa. "
         "(Opcional: sem esta autorização a análise é feita, mas nada é guardado.)")
-    usuario = st.text_input("Identificação (opcional — gravada apenas como hash)")
+    usuario = st.text_input(
+        "Seu nome ou e-mail (opcional)",
+        help="Serve para você pedir a exclusão do que enviou. O texto é guardado em forma de código, "
+             "não como você digitou.")
 else:
     st.caption("Armazenamento desativado: o material enviado é analisado e descartado.")
 
@@ -232,9 +235,9 @@ if st.button("Analisar", type="primary", disabled=not (arquivo or link)):
 # --- Direito de exclusão ---------------------------------------------------------
 if ARMAZENAMENTO_ATIVO:
     with st.expander("Excluir meus dados"):
-        st.write("Apaga todo o material e as análises enviados com a identificação informada. "
+        st.write("Apaga todo o material e as análises enviados com o nome ou e-mail informado. "
                  f"Dúvidas ou outros pedidos: {CONTATO}.")
-        quem = st.text_input("Identificação usada nos envios", key="excluir_quem")
+        quem = st.text_input("Nome ou e-mail usado nos envios", key="excluir_quem")
         if st.button("Excluir", disabled=not quem.strip()):
             try:
                 with oa.conectar_base(PASTA) as con_ex:

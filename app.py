@@ -14,6 +14,7 @@ import hmac
 import io
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import anthropic
@@ -216,30 +217,40 @@ if st.button("Analisar", type="primary", disabled=not (arquivo or link)):
                 con.close()  # não deixa conexões abertas no banco
 
 # --- Direito de exclusão ---------------------------------------------------------
+# A exclusão por nome livre foi removida: identificação não é autenticação e pode permitir
+# exclusão arbitrária de dados de terceiros. Solicitações são atendidas pelo contato indicado.
 if ARMAZENAMENTO_ATIVO:
     with st.expander("Excluir meus dados"):
-        st.write("Apaga todo o material e as análises enviados com a identificação informada. "
-                 f"Dúvidas ou outros pedidos: {CONTATO}.")
-        quem = st.text_input("Identificação usada nos envios", key="excluir_quem")
-        if st.button("Excluir", disabled=not quem.strip()):
-            try:
-                with oa.conectar_base(PASTA) as con_ex:
-                    n = oa.excluir(con_ex, usuario_hash=oa.pseudonimizar(quem))
-                st.success(f"{n} registro(s) excluído(s).")
-            except Exception as e:
-                st.error(f"Não foi possível excluir: {e}")
+        st.write(f"Para solicitar a exclusão, entre em contato com {CONTATO}.")
 
 
 # --- Área administrativa (consulta dos dados guardados) -----------------------------
 ADMIN_CODE = os.environ.get("OPENS_ADMIN_CODE")
 if ARMAZENAMENTO_ATIVO and ADMIN_CODE:
     with st.expander("Área administrativa"):
-        digitado_admin = st.text_input("Código administrativo", type="password", key="admin_codigo")
-        if not digitado_admin:
-            pass
-        elif not hmac.compare_digest(digitado_admin.encode(), ADMIN_CODE.encode()):
-            st.error("Código administrativo inválido.")
+        if "admin_tentativas" not in st.session_state:
+            st.session_state.admin_tentativas = 0
+            st.session_state.admin_bloqueado_ate = 0
+        agora = time.monotonic()
+        if agora < st.session_state.admin_bloqueado_ate:
+            st.error("Área administrativa temporariamente bloqueada após tentativas inválidas.")
         else:
+            digitado_admin = st.text_input("Código administrativo", type="password", key="admin_codigo")
+            if digitado_admin:
+                if not hmac.compare_digest(digitado_admin.encode(), ADMIN_CODE.encode()):
+                    st.session_state.admin_tentativas += 1
+                    if st.session_state.admin_tentativas >= 5:
+                        st.session_state.admin_bloqueado_ate = agora + 15 * 60
+                        st.session_state.admin_tentativas = 0
+                        st.error("Muitas tentativas inválidas. Bloqueio temporário de 15 minutos.")
+                    else:
+                        st.error("Código administrativo inválido.")
+                else:
+                    st.session_state.admin_tentativas = 0
+                    autorizado_admin = True
+            else:
+                autorizado_admin = False
+        if 'autorizado_admin' in locals() and autorizado_admin:
             filtro = st.selectbox("Filtrar por resultado",
                                   ["todos", "suspeito", "não suspeito", "não aplicável"], key="admin_filtro")
             try:
@@ -262,9 +273,15 @@ if ARMAZENAMENTO_ATIVO and ADMIN_CODE:
                 if contagem:
                     st.markdown("**Ocorrências por critério**")
                     st.bar_chart(contagem)
+                def _csv_seguro(valor):
+                    texto = "" if valor is None else str(valor)
+                    if texto.startswith(("=", "+", "-", "@", "\t", "\r")):
+                        texto = "'" + texto
+                    return texto
                 saida = io.StringIO()
-                escritor = csv.DictWriter(saida, fieldnames=list(linhas[0].keys()))
+                fieldnames = list(linhas[0].keys())
+                escritor = csv.DictWriter(saida, fieldnames=fieldnames)
                 escritor.writeheader()
-                escritor.writerows(linhas)
+                escritor.writerows({chave: _csv_seguro(valor) for chave, valor in l.items()} for l in linhas)
                 st.download_button("Baixar tabela (CSV)", ("﻿" + saida.getvalue()).encode("utf-8"),
                                    file_name="identificador_publicidade_sexista.csv", mime="text/csv")

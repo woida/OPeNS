@@ -604,6 +604,7 @@ class _HTTPSConexaoPinada(http.client.HTTPSConnection):
         hostname = self.host
         ip = _ip_global_pinado(hostname)
         contexto = self._context or ssl.create_default_context()
+        contexto.minimum_version = ssl.TLSVersion.TLSv1_2
         sock = socket.create_connection((ip, self.port), timeout=self.timeout)
         self.sock = contexto.wrap_socket(sock, server_hostname=hostname)
 
@@ -696,6 +697,7 @@ def baixar_link(url: str, pasta_tmp: Path, _nivel: int = 0) -> tuple[Path, str |
                         raise ValueError("Tempo total para baixar o link excedeu o limite.")
                     total += len(chunk)
                     if total > LIMITE_DOWNLOAD:
+                        destino.unlink(missing_ok=True)
                         raise ValueError("Arquivo do link excede o limite de 100 MB.")
                     f.write(chunk)
             return destino, None
@@ -721,8 +723,13 @@ def _sha256(caminho: Path) -> str:
 
 def guardar_midia(pasta: Path, caminho: Path) -> tuple[str, Path]:
     """Copia a mídia para a base usando o SHA-256 como nome (sem duplicar)."""
+    if caminho.suffix.lower() not in EXT_IMAGEM | EXT_VIDEO:
+        raise ValueError("Tipo de mídia não permitido.")
     sha = _sha256(caminho)
-    destino = pasta / "midias" / f"{sha}{caminho.suffix.lower()}"
+    pasta_midias = (pasta / "midias").resolve()
+    destino = (pasta_midias / f"{sha}{caminho.suffix.lower()}").resolve()
+    if destino.parent != pasta_midias:
+        raise ValueError("Destino de mídia inválido.")
     if not destino.exists():
         shutil.copy2(caminho, destino)
     return sha, destino
@@ -739,7 +746,9 @@ def registrar(con: psycopg.Connection, pasta: Path, origem: str, link: str | Non
             tipo = "video" if ext in EXT_VIDEO else "imagem"
             if not menores:  # minimização: mídia com menores não é retida
                 if midias_ativas():
-                    destino_novo = not (pasta / "midias" / f"{_sha256(caminho)}{ext}").exists()
+                    sha_existente = _sha256(caminho)
+                    destino_existente = (pasta / "midias" / f"{sha_existente}{ext}").resolve()
+                    destino_novo = not destino_existente.exists()
                     sha, destino = guardar_midia(pasta, caminho)
                 else:
                     sha = _sha256(caminho)  # sem guardar o arquivo: só a "impressão digital", para achar repetidos

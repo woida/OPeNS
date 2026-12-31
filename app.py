@@ -275,7 +275,7 @@ if ARMAZENAMENTO_ATIVO and ADMIN_CODE:
                     st.bar_chart(contagem)
                 def _csv_seguro(valor):
                     texto = "" if valor is None else str(valor)
-                    if texto.startswith(("=", "+", "-", "@", "\t", "\r")):
+                    if texto.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
                         texto = "'" + texto
                     return texto
                 saida = io.StringIO()

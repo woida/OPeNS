@@ -656,7 +656,8 @@ def analisar_youtube(vid: str, client, modelo: str) -> dict:
     """O Gemini assiste ao vídeo público pelo link (etapa 1) e o Claude audita a descrição (etapa 2)."""
     from google import genai  # usa a variável GEMINI_API_KEY
 
-    interacao = genai.Client().interactions.create(
+    gemini = genai.Client()  # manter a referência: um cliente temporário é fechado antes do envio
+    interacao = gemini.interactions.create(
         model=os.environ.get("OPENS_MODELO_VIDEO", MODELO_VIDEO_GEMINI),
         input=[{"type": "text", "text": PROMPT_DESCRICAO + PEDIDO_AUDIO},
                {"type": "video", "uri": f"https://www.youtube.com/watch?v={vid}"}],

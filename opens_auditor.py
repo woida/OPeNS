@@ -38,6 +38,7 @@ import datetime as dt
 import hashlib
 import hmac
 import html
+import http.client
 import io
 import ipaddress
 import json
@@ -46,8 +47,10 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -299,15 +302,22 @@ def carregar_imagem(caminho: Path) -> list[dict]:
 
 
 def extrair_quadros(caminho: Path, n_quadros: int, lado_max: int = 1024) -> list[dict]:
-    """Amostra n quadros igualmente espaçados do vídeo."""
+    """Extrai todos os quadros de vídeos curtos para não omitir cenas."""
     import cv2
 
     cap = cv2.VideoCapture(str(caminho))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if total <= 0:
         raise RuntimeError(f"Não foi possível ler o vídeo: {caminho}")
-    n = min(n_quadros, total)
-    indices = sorted({int(total * (i + 0.5) / n) for i in range(n)})
+    largura = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    altura = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if largura <= 0 or altura <= 0 or largura > 4096 or altura > 4096 or largura * altura > 16_777_216:
+        cap.release()
+        raise ValueError("Vídeo possui dimensões excessivas; envie uma versão com quadros menores.")
+    if total > 64:
+        cap.release()
+        raise ValueError("Vídeo tem muitos quadros; envie uma versão com até 64 quadros para análise segura.")
+    indices = range(total)
     blocos = []
     for idx in indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
@@ -536,8 +546,12 @@ def limpar_link(url: str) -> str:
 
 def contem_menores(r: dict) -> bool:
     """Há pessoa aparentemente menor de idade, ou o critério 2 foi acionado."""
+    if "erro" in r:
+        return True
     idades = {"criança", "crianca", "adolescente"}
     if any(str(p.get("idade_aparente", "")).lower() in idades for p in r.get("pessoas", [])):
+        return True
+    if r.get("menores_com_exposicao") is True:
         return True
     return any("menores" in c.lower() for c in r.get("criterios_acionados", []))
 
@@ -562,8 +576,52 @@ class _Redirecionador(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _ip_global_pinado(hostname: str) -> str:
+    """Resolve and select one public address for a pinned HTTP connection."""
+    try:
+        enderecos = {ai[4][0] for ai in socket.getaddrinfo(hostname, None)}
+    except socket.gaierror as e:
+        raise ValueError(f"Não foi possível resolver o endereço do link: {e}")
+    ip_publicos = []
+    for ip in enderecos:
+        endereco = ipaddress.ip_address(ip.split("%")[0])
+        if endereco.is_global:
+            ip_publicos.append(str(endereco))
+    if not ip_publicos:
+        raise ValueError("Link bloqueado: aponta para um endereço interno/privado.")
+    return sorted(ip_publicos)[0]
+
+
+class _HTTPConexaoPinada(http.client.HTTPConnection):
+    def connect(self):
+        hostname = self.host
+        ip = _ip_global_pinado(hostname)
+        self.sock = socket.create_connection((ip, self.port), timeout=self.timeout)
+
+
+class _HTTPSConexaoPinada(http.client.HTTPSConnection):
+    def connect(self):
+        hostname = self.host
+        ip = _ip_global_pinado(hostname)
+        contexto = self._context or ssl.create_default_context()
+        contexto.minimum_version = ssl.TLSVersion.TLSv1_2
+        sock = socket.create_connection((ip, self.port), timeout=self.timeout)
+        self.sock = contexto.wrap_socket(sock, server_hostname=hostname)
+
+
+class _HTTPPinado(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_HTTPConexaoPinada, req)
+
+
+class _HTTPSPinado(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HTTPSConexaoPinada, req)
+
+
 HTML_MIMES = ("text/html", "application/xhtml+xml")
 LIMITE_PAGINA = 2 * 1024 * 1024  # 2 MB de HTML é mais que suficiente para ler as meta tags
+LIMITE_TEMPO_DOWNLOAD = 30
 NOTA_LINK_PAGINA = (
     "Link de página da web: como o endereço não aponta direto para um arquivo, foi analisada a mídia de "
     "pré-visualização declarada pela página (imagem ou vídeo principal), e não a página inteira. Páginas "
@@ -601,14 +659,25 @@ def baixar_link(url: str, pasta_tmp: Path, _nivel: int = 0) -> tuple[Path, str |
     página declara (og:video / og:image). Devolve (caminho, nota); a nota só existe no caso da página.
     """
     _validar_url(url)
-    opener = urllib.request.build_opener(_Redirecionador)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _HTTPPinado(), _HTTPSPinado(), _Redirecionador
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "OPeNS-Auditor/1.0"})
     pagina = None
-    with opener.open(req, timeout=30) as resp:
+    inicio = time.monotonic()
+    with opener.open(req, timeout=10) as resp:
         mime = resp.headers.get_content_type()
         if mime in HTML_MIMES:
             charset = resp.headers.get_content_charset() or "utf-8"
-            pagina = resp.read(LIMITE_PAGINA).decode(charset, errors="replace")
+            dados = bytearray()
+            while len(dados) < LIMITE_PAGINA:
+                if time.monotonic() - inicio > LIMITE_TEMPO_DOWNLOAD:
+                    raise ValueError("Tempo total para baixar o link excedeu o limite.")
+                bloco = resp.read(min(64 * 1024, LIMITE_PAGINA - len(dados)))
+                if not bloco:
+                    break
+                dados.extend(bloco)
+            pagina = dados.decode(charset, errors="replace")
             url_final = resp.geturl()
         else:
             ext = TIPOS_MIME.get(mime)
@@ -623,8 +692,12 @@ def baixar_link(url: str, pasta_tmp: Path, _nivel: int = 0) -> tuple[Path, str |
             total = 0
             with open(destino, "wb") as f:
                 while chunk := resp.read(1024 * 1024):
+                    if time.monotonic() - inicio > LIMITE_TEMPO_DOWNLOAD:
+                        destino.unlink(missing_ok=True)
+                        raise ValueError("Tempo total para baixar o link excedeu o limite.")
                     total += len(chunk)
                     if total > LIMITE_DOWNLOAD:
+                        destino.unlink(missing_ok=True)
                         raise ValueError("Arquivo do link excede o limite de 100 MB.")
                     f.write(chunk)
             return destino, None
@@ -650,8 +723,13 @@ def _sha256(caminho: Path) -> str:
 
 def guardar_midia(pasta: Path, caminho: Path) -> tuple[str, Path]:
     """Copia a mídia para a base usando o SHA-256 como nome (sem duplicar)."""
+    if caminho.suffix.lower() not in EXT_IMAGEM | EXT_VIDEO:
+        raise ValueError("Tipo de mídia não permitido.")
     sha = _sha256(caminho)
-    destino = pasta / "midias" / f"{sha}{caminho.suffix.lower()}"
+    pasta_midias = (pasta / "midias").resolve()
+    destino = (pasta_midias / f"{sha}{caminho.suffix.lower()}").resolve()
+    if destino.parent != pasta_midias:
+        raise ValueError("Destino de mídia inválido.")
     if not destino.exists():
         shutil.copy2(caminho, destino)
     return sha, destino
@@ -661,33 +739,43 @@ def registrar(con: psycopg.Connection, pasta: Path, origem: str, link: str | Non
               caminho: Path | None, r: dict, usuario_hash: str | None, dias: int) -> None:
     menores = contem_menores(r)
     sha = destino = tipo = None
+    destino_novo = False
     if caminho is not None and caminho.exists():
         ext = caminho.suffix.lower()
         if ext in EXT_IMAGEM | EXT_VIDEO:
             tipo = "video" if ext in EXT_VIDEO else "imagem"
             if not menores:  # minimização: mídia com menores não é retida
                 if midias_ativas():
+                    sha_existente = _sha256(caminho)
+                    destino_existente = (pasta / "midias" / f"{sha_existente}{ext}").resolve()
+                    destino_novo = not destino_existente.exists()
                     sha, destino = guardar_midia(pasta, caminho)
                 else:
                     sha = _sha256(caminho)  # sem guardar o arquivo: só a "impressão digital", para achar repetidos
     link_limpo = limpar_link(link) if link else None
     dados = {**r, "arquivo": link_limpo or "(arquivo enviado)"}  # sem nome de arquivo do usuário
     dados.pop("id_base", None)
-    cur = con.execute(
-        """INSERT INTO submissoes (retencao_ate, usuario_hash, origem, link, tipo, sha256,
-                                   caminho_midia, midia_retida, contem_menores,
-                                   consentimento_versao, consentimento_em,
-                                   resultado, criterios, analise, erro)
-           VALUES (now() + (%s * interval '1 day'), %s, %s, %s, %s, %s, %s, %s, %s,
-                   %s, now(), %s, %s, %s, %s)
-           RETURNING id""",
-        (dias, usuario_hash, origem, link_limpo, tipo, sha,
-         str(destino.resolve()) if destino else None, destino is not None, menores,
-         TERMO_VERSAO, r.get("resultado"), r.get("criterios_acionados", []),
-         Jsonb(dados), r.get("erro")),
-    )
-    r["id_base"] = cur.fetchone()[0]
-    con.commit()
+    try:
+        cur = con.execute(
+            """INSERT INTO submissoes (retencao_ate, usuario_hash, origem, link, tipo, sha256,
+                                       caminho_midia, midia_retida, contem_menores,
+                                       consentimento_versao, consentimento_em,
+                                       resultado, criterios, analise, erro)
+               VALUES (now() + (%s * interval '1 day'), %s, %s, %s, %s, %s, %s, %s, %s,
+                       %s, now(), %s, %s, %s, %s)
+               RETURNING id""",
+            (dias, usuario_hash, origem, link_limpo, tipo, sha,
+             str(destino.resolve()) if destino else None, destino is not None, menores,
+             TERMO_VERSAO, r.get("resultado"), r.get("criterios_acionados", []),
+             Jsonb(dados), r.get("erro")),
+        )
+        r["id_base"] = cur.fetchone()[0]
+        con.commit()
+    except Exception:
+        con.rollback()
+        if destino_novo and destino is not None:
+            destino.unlink(missing_ok=True)
+        raise
 
 
 def consultar(con: psycopg.Connection, resultado: str | None = None, limite: int = 1000) -> list[dict]:
